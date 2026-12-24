@@ -1,16 +1,11 @@
 """Scalar metric accumulation with the reduction op declared once per metric."""
 
 import math
-from enum import Enum, auto
 
 import torch
 import torch.distributed as dist
 
-
-class MetricReduce(Enum):
-    MEAN = auto()
-    MAX = auto()
-    REPLICATED = auto()
+from miles.core.contracts.metrics import MetricReduce
 
 
 def _group_size(group) -> int:

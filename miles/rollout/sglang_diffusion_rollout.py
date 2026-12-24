@@ -144,7 +144,7 @@ class GenerateState(metaclass=SingletonMeta):
         self.response_parsers = [
             RolloutImageResponseParserActor.options(
                 scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=self.node_id, soft=False)
-            ).remote()
+            ).remote(primary_stream=getattr(args, "primary_stream", "visual"))
             for _ in range(args.rollout_parser_num_workers)
         ]
         self._parser_rr = 0
@@ -311,14 +311,28 @@ async def release_generated_outputs(state: GenerateState, samples: list[Sample])
     The samples' outputs become ``None``, except the kept ones, which become tensors; a waveform follows its
     sample's output. The rollout's release deletes whatever a failed delete leaves.
     """
-    # The engine stores a response's outputs together: where the output is stored, so is the waveform, if any.
-    stored_samples = [sample for sample in samples if isinstance(sample.generated_output, StoredTensor)]
-    if not stored_samples:
+    def _sample_stored_outputs(sample: Sample) -> list[StoredTensor]:
+        found: list[StoredTensor] = []
+        seen: set[tuple[Any, str]] = set()
+        candidates: list[Any] = [sample.generated_output, sample.generated_audio]
+        candidates.extend(art.data for art in (sample.generated_media_by_stream or {}).values())
+        for val in candidates:
+            if isinstance(val, StoredTensor):
+                key = (val.ref.key, val.field)
+                if key not in seen:
+                    seen.add(key)
+                    found.append(val)
+        return found
+
+    stored_by_sample = [(sample, stored) for sample in samples if (stored := _sample_stored_outputs(sample))]
+    if not stored_by_sample:
         return
+    stored_samples = [sample for sample, _ in stored_by_sample]
     # taken before the read is awaited, so concurrent microgroups keep at most --wandb-log-num-images in all
-    media_samples = stored_samples[: state.media_outputs_left]
+    visual_stored_samples = [sample for sample in stored_samples if isinstance(sample.generated_output, StoredTensor)]
+    media_samples = visual_stored_samples[: state.media_outputs_left]
     state.media_outputs_left -= len(media_samples)
-    waveform_samples = [sample for sample in media_samples if sample.generated_audio is not None]
+    waveform_samples = [sample for sample in media_samples if isinstance(sample.generated_audio, StoredTensor)]
     media_tensors, media_waveforms = [], []
     if media_samples:
         media_outputs = [sample.generated_output for sample in media_samples]
@@ -332,16 +346,20 @@ async def release_generated_outputs(state: GenerateState, samples: list[Sample])
             logger.warning(
                 "Failed to read %d outputs kept for media; they are not logged", len(media_samples), exc_info=True
             )
-            media_samples, waveform_samples, media_tensors = [], [], []
+            media_samples, waveform_samples, media_tensors, media_waveforms = [], [], [], []
     output_refs = []
-    for sample in stored_samples:
-        ref = sample.generated_output.ref
-        output_fields = {sample.generated_output.field}
-        if sample.generated_audio is not None:
-            output_fields.add(sample.generated_audio.field)
-        output_refs.append(
-            msgspec.structs.replace(ref, fields=tuple(spec for spec in ref.fields if spec.name in output_fields))
-        )
+    for _sample, stored_list in stored_by_sample:
+        refs_by_key: dict[Any, tuple[Any, set[str]]] = {}
+        for st in stored_list:
+            entry = refs_by_key.get(st.ref.key)
+            if entry is None:
+                refs_by_key[st.ref.key] = (st.ref, {st.field})
+            else:
+                entry[1].add(st.field)
+        for ref, output_fields in refs_by_key.values():
+            output_refs.append(
+                msgspec.structs.replace(ref, fields=tuple(spec for spec in ref.fields if spec.name in output_fields))
+            )
     try:
         await asyncio.to_thread(state.output_store.delete_many, output_refs)
     except Exception:
@@ -351,10 +369,16 @@ async def release_generated_outputs(state: GenerateState, samples: list[Sample])
     for sample in stored_samples:
         sample.generated_output = None
         sample.generated_audio = None
+        sample.generated_media_by_stream.clear()
+    from miles.core.contracts.model import MediaArtifact
+
     for sample, tensor in zip(media_samples, media_tensors, strict=True):
         sample.generated_output = tensor
+        sample.generated_media_by_stream["visual"] = MediaArtifact(data=tensor)
     for sample, waveform in zip(waveform_samples, media_waveforms, strict=True):
         sample.generated_audio = waveform
+        meta = {"sample_rate": sample.audio_sample_rate} if sample.audio_sample_rate is not None else {}
+        sample.generated_media_by_stream["audio"] = MediaArtifact(data=waveform, metadata=meta)
 
 
 async def generate_and_rm_microgroup(
@@ -620,6 +644,7 @@ def release_eval_sample_media(args: Namespace, sample: Sample) -> None:
         return
     sample.generated_output = None
     sample.generated_audio = None
+    sample.generated_media_by_stream.clear()
 
 
 # eval only

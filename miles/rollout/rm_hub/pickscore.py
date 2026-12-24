@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import replace
 
 import ray
 import torch
@@ -145,7 +144,7 @@ async def pickscore_rm(args, samples: Sequence[Sample]) -> list[float]:
         output = sample.generated_media
         if not isinstance(output.visual, StoredTensor):
             frame_indices = sample_frame_indices(output.visual.shape[1], args.pickscore_num_frames)
-            output = replace(output, visual=output.visual[:, frame_indices])
+            output = output.with_stream("visual", output.visual[:, frame_indices])
         outputs.append(output)
     scores, max_queue_depth = await pool.score(outputs, [s.prompt for s in samples])
     record_reward_queue_depth(samples, "pickscore", max_queue_depth)

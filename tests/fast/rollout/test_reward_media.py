@@ -70,11 +70,34 @@ def test_scorer_without_required_media_is_rejected_when_its_pool_is_built(actor)
         _pool(type("Scorer", (), {}))
 
 
-@pytest.mark.parametrize("required_media", [frozenset(), frozenset({"video"})], ids=["empty", "unknown_field"])
-def test_required_media_must_name_visual_or_audio(actor, required_media):
-    """Either would have the pool send the scorer nothing, and the scorer crash on a None it cannot explain."""
-    with pytest.raises(TypeError, match="must name visual, audio or both"):
-        _pool(_scorer(required_media))
+def test_required_media_must_be_non_empty(actor):
+    """An empty required_media would have the pool send the scorer nothing."""
+    with pytest.raises(TypeError, match="must name at least one media stream"):
+        _pool(_scorer(frozenset()))
+
+
+@pytest.mark.asyncio
+async def test_arbitrary_stream_required_media_is_accepted_and_filtered(actor):
+    """A 3rd-stream scorer (e.g. ``{"action"}``) is accepted without core edits and only receives its stream."""
+    from miles.core.contracts.model import MediaArtifact
+
+    action = torch.zeros(12, 7)
+    sample = Sample(
+        prompt="p",
+        generated_output=_VIDEO,
+        generated_media_by_stream={
+            "visual": MediaArtifact(data=_VIDEO),
+            "action": MediaArtifact(data=action),
+        },
+    )
+    await _pool(_scorer(frozenset({"action"})), name="act").score([sample.generated_media], [sample.prompt])
+    sent = _sent_output(actor)
+    assert sent.visual is None and sent.audio is None
+    assert sent.get_stream("action").data is action
+
+    with pytest.raises(ValueError, match="the act reward requires action"):
+        await _pool(_scorer(frozenset({"action"})), name="act").score([GeneratedMedia(visual=_VIDEO)], ["p"])
+    assert actor.score_batch.remote.call_count == 1
 
 
 @pytest.mark.asyncio

@@ -87,30 +87,61 @@ def record_reward_queue_depth(samples, name: str, max_queue_depth: int) -> None:
 class _StoredOutputRewardActor:
     """A reward actor that reads the stored outputs it is given from the output store, then scores them."""
 
-    def __init__(self, *, scorer_cls, scorer_kwargs: dict, args) -> None:
+    def __init__(self, *, scorer_cls, scorer_kwargs: dict, args, stream_layout_specs: dict | None = None) -> None:
         # like the train and rollout actors, so the reader's registrations are logged
         configure_logger()
         self._scorer = scorer_cls(**scorer_kwargs)
         self._reader = StoredTensorReader(connect_output_store(args))
+        self._stream_layout_specs = stream_layout_specs or {}
 
     def score_batch(self, outputs: list[GeneratedMedia], prompts: list[str]) -> list[float]:
-        # eval outputs arrive inline
-        stored_visuals = [output.visual for output in outputs if isinstance(output.visual, StoredTensor)]
-        if stored_visuals:
-            visuals = iter(read_generated_outputs(self._reader, stored_visuals))
-            outputs = [
-                replace(output, visual=next(visuals)) if isinstance(output.visual, StoredTensor) else output
-                for output in outputs
-            ]
-        stored_audios = [output.audio for output in outputs if isinstance(output.audio, StoredTensor)]
-        if stored_audios:
-            # not read_generated_outputs: a waveform has no video layout to normalize
-            audios = iter(self._reader.read(stored_audios))
-            outputs = [
-                replace(output, audio=next(audios)) if isinstance(output.audio, StoredTensor) else output
-                for output in outputs
-            ]
-        return self._scorer.score_batch(outputs, prompts)
+        # Materialize each stored stream ONCE (never double-read visual/audio from both legacy fields and streams).
+        stream_names = sorted(
+            {
+                *(name for output in outputs for name, art in output.streams.items() if isinstance(art.data, StoredTensor)),
+                *(("visual",) if any(isinstance(o.visual, StoredTensor) for o in outputs) else ()),
+                *(("audio",) if any(isinstance(o.audio, StoredTensor) for o in outputs) else ()),
+            }
+        )
+        materialized: list[GeneratedMedia] = [
+            replace(
+                output,
+                streams={k: replace(v) for k, v in output.streams.items()},
+            )
+            for output in outputs
+        ]
+        for stream_name in stream_names:
+            refs: list[StoredTensor] = []
+            positions: list[int] = []
+            for idx, output in enumerate(materialized):
+                art = output.streams.get(stream_name)
+                if art is not None and isinstance(art.data, StoredTensor):
+                    refs.append(art.data)
+                    positions.append(idx)
+                elif stream_name == "visual" and isinstance(output.visual, StoredTensor):
+                    refs.append(output.visual)
+                    positions.append(idx)
+                elif stream_name == "audio" and isinstance(output.audio, StoredTensor):
+                    refs.append(output.audio)
+                    positions.append(idx)
+            if not refs:
+                continue
+            layout = self._stream_layout_specs.get(stream_name)
+            if layout is not None:
+                loaded = [layout.normalize(t) for t in self._reader.read(refs)]
+            elif stream_name == "visual":
+                loaded = read_generated_outputs(self._reader, refs)
+            else:
+                loaded = self._reader.read(refs)
+            for idx, tensor in zip(positions, loaded, strict=True):
+                output = materialized[idx]
+                if stream_name in output.streams:
+                    output.streams[stream_name].data = tensor
+                if stream_name == "visual":
+                    materialized[idx] = replace(output, visual=tensor)
+                elif stream_name == "audio":
+                    materialized[idx] = replace(output, audio=tensor)
+        return self._scorer.score_batch(materialized, prompts)
 
 
 class AsyncRewardActorPool:
@@ -138,6 +169,7 @@ class AsyncRewardActorPool:
         actor_max_concurrency: int = 1,
         placement_group=None,
         slots: ColocatedRewardSlots | None = None,
+        stream_layout_specs: dict | None = None,
     ) -> None:
         if colocate:
             if placement_group is None or slots is None:
@@ -150,16 +182,21 @@ class AsyncRewardActorPool:
             num_gpus_per_worker = COLOCATED_REWARD_GPU
         else:
             strategies = ["DEFAULT"] * num_workers
-        required_media = actor_cls.required_media
-        if not required_media or not required_media <= {"visual", "audio"}:
-            raise TypeError(
-                f"{actor_cls.__name__}.required_media must name visual, audio or both; got {set(required_media)}"
-            )
+        required_media = frozenset(actor_cls.required_media)
+        if not required_media:
+            raise TypeError(f"{actor_cls.__name__}.required_media must name at least one media stream; got empty set")
+        self._required_media = required_media
         self._requires_visual = "visual" in required_media
         self._requires_audio = "audio" in required_media
         self._name = name
         if args.use_output_store:
-            actor_kwargs = {"scorer_cls": actor_cls, "scorer_kwargs": actor_kwargs, "args": args}
+            actor_kwargs = {
+                "scorer_cls": actor_cls,
+                "scorer_kwargs": actor_kwargs,
+                "args": args,
+            }
+            if stream_layout_specs is not None:
+                actor_kwargs["stream_layout_specs"] = stream_layout_specs
             actor_cls = _StoredOutputRewardActor
 
         self._actors = [
@@ -212,12 +249,22 @@ class AsyncRewardActorPool:
     def _only_required_fields(self, output: GeneratedMedia) -> GeneratedMedia:
         """``output`` without the fields this pool's scorer does not require, so they neither cross Ray nor are read
         from the store."""
-        if self._requires_visual and output.visual is None:
-            raise ValueError(f"the {self._name} reward requires visual, but a sample generated none")
-        if self._requires_audio and output.audio is None:
-            raise ValueError(f"the {self._name} reward requires audio, but a sample generated none")
+        required_media = getattr(self, "_required_media", None)
+        if required_media is None:
+            required_media = frozenset(
+                name
+                for name, needed in (("visual", self._requires_visual), ("audio", self._requires_audio))
+                if needed
+            )
+        kept_streams = {}
+        for stream_name in required_media:
+            artifact = output.get_stream(stream_name)
+            if artifact is None or artifact.data is None:
+                raise ValueError(f"the {self._name} reward requires {stream_name}, but a sample generated none")
+            kept_streams[stream_name] = artifact
         return replace(
             output,
             visual=output.visual if self._requires_visual else None,
             audio=output.audio if self._requires_audio else None,
+            streams=kept_streams,
         )

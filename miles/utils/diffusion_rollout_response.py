@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from typing import Any
 
 import msgpack
 import ray
 import torch
 
+from miles.core.contracts.model import MediaArtifact, StreamLayoutSpec
+from miles.plugins.media.layouts import (
+    RawTensorLayout,
+    VisualCFHWLayout,
+    generated_output_hw,
+    generated_output_num_frames,
+    normalize_visual_cfhw,
+)
 from miles.utils.output_store import StoredTensor, StoredTensorReader
-from miles.utils.processing_utils import fhwc_to_cfhw
 from miles.utils.types import (
     CondKwargs,
     DenoisingEnv,
@@ -29,9 +36,6 @@ __all__ = [
     "check_generated_resolution",
     "RolloutImageResponseParserActor",
 ]
-
-_IMAGE_CHANNEL_COUNTS = (1, 3, 4)
-
 
 def _default_deserialize_func(value: Any) -> torch.Tensor | None:
     if value is None:
@@ -57,54 +61,20 @@ def _store_deserialize_func(ref, deserialize_func: Callable[[Any], torch.Tensor 
     return deserialize
 
 
-def generated_output_num_frames(shape: Sequence[int]) -> int:
-    """Return the frame count of a CHW/HWC (one frame) or CFHW/FHWC output shape."""
-    first_is_channel, _ = _channel_ends(shape)
-    if len(shape) == 3:
-        return 1
-    return int(shape[1] if first_is_channel else shape[0])
-
-
-def generated_output_hw(shape: Sequence[int]) -> tuple[int, int]:
-    """Return ``(height, width)`` for a CHW/HWC or CFHW/FHWC output shape."""
-    _, last_is_channel = _channel_ends(shape)
-    height, width = shape[-3:-1] if last_is_channel else shape[-2:]
-    return int(height), int(width)
-
-
-def _channel_ends(shape: Sequence[int]) -> tuple[bool, bool]:
-    if len(shape) not in (3, 4):
-        raise ValueError(f"generated_output must be CHW/HWC or CFHW/FHWC, got shape {tuple(shape)}")
-    first_is_channel = shape[0] in _IMAGE_CHANNEL_COUNTS
-    last_is_channel = shape[-1] in _IMAGE_CHANNEL_COUNTS
-    if first_is_channel and last_is_channel:
-        raise ValueError(
-            "generated_output layout is ambiguous because both the first and last "
-            f"dimensions look like channels: {tuple(shape)}"
-        )
-    if not (first_is_channel or last_is_channel):
-        raise ValueError(
-            "generated_output has no recognizable channel dimension; expected "
-            f"1, 3, or 4 channels, got shape {tuple(shape)}"
-        )
-    return first_is_channel, last_is_channel
+def _deserialize_tree(value: Any, *, deserialize_func: Callable[[Any], Any]) -> Any:
+    """Recursively deserialize arbitrary serialized tensor trees for extensible model CondPayload extras."""
+    if _is_serialized_tensor(value):
+        return deserialize_func(value)
+    if isinstance(value, dict):
+        return {k: _deserialize_tree(v, deserialize_func=deserialize_func) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_deserialize_tree(v, deserialize_func=deserialize_func) for v in value]
+    return value
 
 
 def _normalize_generated_output(tensor: torch.Tensor | None) -> torch.Tensor | None:
     """Normalize a per-sample image/video to ``[C, F, H, W]``."""
-    if tensor is None:
-        return None
-    first_is_channel, _ = _channel_ends(tensor.shape)
-
-    # TODO: Move this canonicalization into sglang-diffusion's rollout response
-    # builder once it exposes an explicit generated-output layout contract.
-    if first_is_channel:
-        canonical = tensor.unsqueeze(1) if tensor.ndim == 3 else tensor
-    else:
-        fhwc = tensor.unsqueeze(0) if tensor.ndim == 3 else tensor
-        canonical = fhwc_to_cfhw(fhwc)
-
-    return canonical.contiguous()
+    return normalize_visual_cfhw(tensor)
 
 
 def read_generated_outputs(reader: StoredTensorReader, stored_outputs: list[StoredTensor]) -> list[torch.Tensor]:
@@ -134,6 +104,33 @@ def _parse_tensor_or_list(
     return [deserialize_func(x) for x in value]
 
 
+_KNOWN_COND_KEYS = frozenset(
+    {
+        "txt_seq_lens",
+        "freqs_cis",
+        "img_shapes",
+        "encoder_hidden_states",
+        "context",
+        "audio_encoder_hidden_states",
+        "encoder_attention_mask",
+        "encoder_hidden_states_mask",
+        "audio_encoder_attention_mask",
+        "pooled_projections",
+        "h3_packed_layout",
+        "h3_token_tags",
+        "h3_reference_visual",
+        "h3_reference_audio",
+        "h3_reference_visual_timestep",
+        "h3_reference_audio_timestep",
+        "pos",
+        "mask",
+        "text_ids",
+        "text_mask",
+        "fps",
+    }
+)
+
+
 def _parse_cond_kwargs(
     data: dict[str, Any] | None,
     *,
@@ -141,6 +138,11 @@ def _parse_cond_kwargs(
 ) -> CondKwargs | None:
     if not data:
         return None
+    extra = {
+        key: _deserialize_tree(val, deserialize_func=deserialize_func)
+        for key, val in data.items()
+        if key not in _KNOWN_COND_KEYS
+    }
     return CondKwargs(
         txt_seq_lens=data.get("txt_seq_lens"),
         freqs_cis=[deserialize_func(x) for x in data.get("freqs_cis", [])],
@@ -177,6 +179,7 @@ def _parse_cond_kwargs(
         text_ids=deserialize_func(data.get("text_ids")),
         text_mask=deserialize_func(data.get("text_mask")),
         fps=data.get("fps"),
+        extra=extra,
     )
 
 
@@ -251,17 +254,7 @@ def _parse_rollout_debug_tensors(
 
 def check_generated_resolution(sample: Sample) -> None:
     """Fail if the rendered output shape disagrees with a strategy-drawn ``sample.height`` / ``width``."""
-    if sample.height is None or sample.width is None:
-        return
-    output = sample.generated_output
-    if output is None:
-        return
-    height, width = generated_output_hw(output.shape)
-    if (height, width) != (sample.height, sample.width):
-        raise ValueError(
-            f"rollout returned a {height}x{width} sample for a {sample.height}x{sample.width} "
-            f"request (prompt {str(sample.prompt)[:60]!r}); the shape strategy and the engine disagree"
-        )
+    VisualCFHWLayout().validate_shape(sample, sample.generated_output)
 
 
 def _parse_extra_streams(
@@ -282,7 +275,7 @@ def _parse_extra_streams(
             rollout_sde_kernel=stream.get("rollout_sde_kernel"),
         )
         for stream_name, stream in (data or {}).items()
-        if stream["rollout_log_probs"] is not None
+        if stream.get("rollout_log_probs") is not None
     }
 
 
@@ -291,6 +284,8 @@ def apply_rollout_image_response(
     body: dict[str, Any],
     *,
     deserialize_func: Callable[[Any], torch.Tensor | None] = _default_deserialize_func,
+    primary_stream: str = "visual",
+    stream_layout_specs: dict[str, StreamLayoutSpec] | None = None,
 ) -> Sample:
     """Fill ``sample`` fields from one ``RolloutImageResponse``-shaped dict (per-sample tensors, no batch dim)."""
     sample.request_id = body.get("request_id") or sample.request_id
@@ -304,18 +299,54 @@ def apply_rollout_image_response(
         sample.rollout_store_ref = StoreRef.from_builtins(ref)
         deserialize_func = _store_deserialize_func(sample.rollout_store_ref, deserialize_func)
 
+    layouts = stream_layout_specs or {}
+    primary_layout = layouts.get(primary_stream)
+    if primary_layout is None:
+        primary_layout = VisualCFHWLayout() if primary_stream == "visual" else RawTensorLayout()
+
     generated_output = deserialize_func(body.get("generated_output"))
-    # a stored output gets its layout where it is read (read_generated_outputs)
-    sample.generated_output = (
-        generated_output
-        if isinstance(generated_output, StoredTensor)
-        else _normalize_generated_output(generated_output)
+    # A stored output gets normalized where it is read (reward actor / media logging);
+    # shape validation runs on both torch.Tensor and StoredTensor via .shape metadata.
+    normalized_primary = (
+        generated_output if isinstance(generated_output, StoredTensor) else primary_layout.normalize(generated_output)
     )
-    check_generated_resolution(sample)
-    # The waveform is the audio stream's decoded output; a pipeline without audio sends no such stream.
-    audio_stream = (body.get("extra_streams") or {}).get("audio") or {}
-    sample.generated_audio = deserialize_func(audio_stream.get("generated_output"))
-    sample.audio_sample_rate = audio_stream.get("sample_rate")
+    sample.generated_output = normalized_primary if primary_stream == "visual" else None
+    if normalized_primary is not None:
+        sample.generated_media_by_stream[primary_stream] = MediaArtifact(data=normalized_primary)
+    primary_layout.validate_shape(sample, normalized_primary)
+
+    # Parse decoded media for every extra stream generically (audio, action, depth, ...).
+    extra_streams_raw = body.get("extra_streams") or {}
+    for stream_name, stream_body in extra_streams_raw.items():
+        if not isinstance(stream_body, dict):
+            continue
+        raw_out = deserialize_func(stream_body.get("generated_output"))
+        if raw_out is None:
+            continue
+        layout = layouts.get(stream_name, RawTensorLayout())
+        norm_out = raw_out if isinstance(raw_out, StoredTensor) else layout.normalize(raw_out)
+        meta = {
+            k: v
+            for k, v in stream_body.items()
+            if k
+            not in (
+                "generated_output",
+                "rollout_log_probs",
+                "rollout_debug_tensors",
+                "dit_trajectory",
+                "rollout_sde_kernel",
+            )
+        }
+        sample.generated_media_by_stream[stream_name] = MediaArtifact(data=norm_out, metadata=meta)
+
+    audio_stream = extra_streams_raw.get("audio") or {}
+    if "audio" in sample.generated_media_by_stream:
+        sample.generated_audio = sample.generated_media_by_stream["audio"].data
+        sample.audio_sample_rate = audio_stream.get("sample_rate")
+    else:
+        sample.generated_audio = None
+        sample.audio_sample_rate = audio_stream.get("sample_rate")
+
     # Eval-mode rollout (rollout=False) sends no log_probs; train-mode always does.
     sample.rollout_log_probs = deserialize_func(body.get("rollout_log_probs"))
     sample.rollout_debug_tensors = _parse_rollout_debug_tensors(
@@ -335,30 +366,34 @@ def apply_rollout_image_response(
 
 @ray.remote(num_cpus=1)
 class RolloutImageResponseParserActor:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        primary_stream: str = "visual",
+        stream_layout_specs: dict[str, StreamLayoutSpec] | None = None,
+    ) -> None:
         import httpx
 
+        self._primary_stream = primary_stream
+        self._stream_layout_specs = stream_layout_specs
         # Keep-alive off: a pooled connection reused as the server's 5s idle timeout fires dies mid-read
         self._client = httpx.Client(limits=httpx.Limits(max_keepalive_connections=0), timeout=httpx.Timeout(None))
 
     def apply_raw(self, samples: list[Sample], raw: bytes) -> list[Sample]:
         bodies = msgpack.unpackb(raw, raw=False)
-        return [apply_rollout_image_response(s, b) for s, b in zip(samples, bodies, strict=True)]
+        return [
+            apply_rollout_image_response(
+                s,
+                b,
+                primary_stream=self._primary_stream,
+                stream_layout_specs=self._stream_layout_specs,
+            )
+            for s, b in zip(samples, bodies, strict=True)
+        ]
 
     def fetch_and_apply(
         self, samples: list[Sample], router_url: str, payload: dict, max_retries: int = 60
     ) -> list[Sample]:
-        """Fetch the rollout response straight from an engine and parse it in this process.
-
-        Args:
-            samples: samples to fill from the response, positionally paired with its bodies.
-            router_url: router base URL, used to pick a least-loaded engine and to ack completion.
-            payload: JSON body of the generate request.
-            max_retries: attempts before giving up; each retry re-picks, so failures re-balance.
-
-        Returns:
-            The filled samples.
-        """
+        """Fetch the rollout response straight from an engine and parse it in this process."""
         for attempt in range(max_retries):
             try:
                 picked = self._client.get(f"{router_url}/pick_worker_for_request")
@@ -378,4 +413,12 @@ class RolloutImageResponseParserActor:
                     raise
                 time.sleep(1)
         bodies = msgpack.unpackb(response.content, raw=False)
-        return [apply_rollout_image_response(s, b) for s, b in zip(samples, bodies, strict=True)]
+        return [
+            apply_rollout_image_response(
+                s,
+                b,
+                primary_stream=self._primary_stream,
+                stream_layout_specs=self._stream_layout_specs,
+            )
+            for s, b in zip(samples, bodies, strict=True)
+        ]

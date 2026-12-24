@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Any
 import torch
 from safetensors.torch import load
 
+from miles.core.contracts.model import CondPayload, MediaArtifact
+
 if TYPE_CHECKING:
     from miles.utils.output_store import StoredTensor
 
@@ -52,6 +54,8 @@ class CondKwargs:
     text_ids: torch.Tensor | None = None
     text_mask: torch.Tensor | None = None
     fps: float | None = None
+    # Generic extensible conditioning payload for new model families (0 edits to core types!).
+    extra: CondPayload = field(default_factory=dict)
 
 
 @dataclass
@@ -86,9 +90,8 @@ class RolloutStreamData:
 class GeneratedMedia:
     """What one sample generated, by stream name; the record every reward scores.
 
-    ``visual`` is ``Sample.generated_output`` and ``audio`` is ``Sample.generated_audio``, renamed only in
-    `Sample.generated_media`. With ``--use-output-store`` a tensor field is a ``StoredTensor`` until a reward actor
-    reads it.
+    Supports both legacy ``visual``/``audio`` fields and arbitrary modality streams via ``streams``.
+    With ``--use-output-store`` tensor fields hold ``StoredTensor`` until materialized by a reward actor.
     """
 
     # [C, F, H, W]; F == 1 for an image.
@@ -96,6 +99,45 @@ class GeneratedMedia:
     # [C, L] waveform at audio_sample_rate.
     audio: torch.Tensor | StoredTensor | None = None
     audio_sample_rate: int | None = None
+    # Arbitrary stream-keyed media artifacts (including non-visual/audio modalities such as "action").
+    streams: dict[str, MediaArtifact] = field(default_factory=dict)
+
+    def get_stream(self, name: str) -> MediaArtifact | None:
+        if name in self.streams:
+            return self.streams[name]
+        if name == "visual" and self.visual is not None:
+            return MediaArtifact(data=self.visual)
+        if name == "audio" and self.audio is not None:
+            meta = {"sample_rate": self.audio_sample_rate} if self.audio_sample_rate is not None else {}
+            return MediaArtifact(data=self.audio, metadata=meta)
+        return None
+
+    def with_stream(
+        self,
+        name: str,
+        data: Any,
+        *,
+        metadata: dict[str, Any] | None = None,
+    ) -> GeneratedMedia:
+        """Return a copy with ``name`` updated in both ``streams`` and legacy fields."""
+        existing = self.streams.get(name)
+        meta = dict(metadata) if metadata is not None else (dict(existing.metadata) if existing is not None else {})
+        if name == "audio" and "sample_rate" not in meta and self.audio_sample_rate is not None:
+            meta["sample_rate"] = self.audio_sample_rate
+        new_streams = {
+            k: MediaArtifact(data=v.data, metadata=dict(v.metadata))
+            for k, v in self.streams.items()
+        }
+        new_streams[name] = MediaArtifact(data=data, metadata=meta)
+        visual = data if name == "visual" else self.visual
+        audio = data if name == "audio" else self.audio
+        audio_sr = meta.get("sample_rate", self.audio_sample_rate) if name == "audio" else self.audio_sample_rate
+        return GeneratedMedia(
+            visual=visual,
+            audio=audio,
+            audio_sample_rate=audio_sr,
+            streams=new_streams,
+        )
 
 
 @dataclass
@@ -134,6 +176,8 @@ class Sample:
     rollout_debug_tensors: RolloutDebugTensors | None = None
     denoising_env: DenoisingEnv | None = None
     dit_trajectory: DiTTrajectory | None = None
+    # Generic modality-keyed decoded media artifacts (mutable for output_store in-place materialization).
+    generated_media_by_stream: dict[str, MediaArtifact] = field(default_factory=dict)
     # The other latent streams the engine rolled out, by name; rollout_log_probs, rollout_debug_tensors and
     # dit_trajectory above are the primary stream's.
     extra_streams: dict[str, RolloutStreamData] = field(default_factory=dict)
@@ -171,11 +215,13 @@ class Sample:
     def to_dict(self):
         value = self.__dict__.copy()
         value["status"] = self.status.value
+        value["schema_version"] = 2
         return value
 
     @staticmethod
     def from_dict(data: dict):
         data = dict(data)
+        schema_version = data.pop("schema_version", 1)
         data["status"] = Sample.Status(data["status"])
         field_names = set(Sample.__dataclass_fields__.keys())
         init_data = {k: v for k, v in data.items() if k in field_names}
@@ -185,6 +231,17 @@ class Sample:
             if key not in field_names:
                 setattr(sample, key, value)
 
+        if sample.generated_media_by_stream is None:
+            sample.generated_media_by_stream = {}
+
+        # v1 -> v2 migration: populate generated_media_by_stream from legacy top-level fields when absent.
+        if schema_version < 2 and not sample.generated_media_by_stream:
+            if sample.generated_output is not None:
+                sample.generated_media_by_stream["visual"] = MediaArtifact(data=sample.generated_output)
+            if sample.generated_audio is not None:
+                meta = {"sample_rate": sample.audio_sample_rate} if sample.audio_sample_rate is not None else {}
+                sample.generated_media_by_stream["audio"] = MediaArtifact(data=sample.generated_audio, metadata=meta)
+
         return sample
 
     def get_reward_value(self, args) -> float:
@@ -193,8 +250,29 @@ class Sample:
     @property
     def generated_media(self) -> GeneratedMedia:
         """What this sample generated, as rewards score it."""
+        raw_streams = self.generated_media_by_stream or {}
+        streams = {
+            k: MediaArtifact(data=v.data, metadata=dict(v.metadata))
+            for k, v in raw_streams.items()
+        }
+        if self.generated_output is not None and "visual" not in streams:
+            streams["visual"] = MediaArtifact(data=self.generated_output)
+        if self.generated_audio is not None and "audio" not in streams:
+            meta = {"sample_rate": self.audio_sample_rate} if self.audio_sample_rate is not None else {}
+            streams["audio"] = MediaArtifact(data=self.generated_audio, metadata=meta)
+        if "audio" in streams and "sample_rate" not in streams["audio"].metadata and self.audio_sample_rate is not None:
+            streams["audio"].metadata["sample_rate"] = self.audio_sample_rate
+        visual = self.generated_output
+        if visual is None and "visual" in streams:
+            visual = streams["visual"].data
+        audio = self.generated_audio
+        audio_sr = self.audio_sample_rate
+        if audio is None and "audio" in streams:
+            audio = streams["audio"].data
+            audio_sr = audio_sr if audio_sr is not None else streams["audio"].metadata.get("sample_rate")
         return GeneratedMedia(
-            visual=self.generated_output,
-            audio=self.generated_audio,
-            audio_sample_rate=self.audio_sample_rate,
+            visual=visual,
+            audio=audio,
+            audio_sample_rate=audio_sr,
+            streams=streams,
         )
